@@ -94,3 +94,21 @@ fn future_schemas_fail_closed() {
         })
     ));
 }
+
+#[test]
+fn unknown_field_kinds_fail_closed() {
+    assert!(matches!(
+        load_descriptor(&fixture("descriptor-unknown-kind.json")),
+        Err(ArtifactError::InvalidArtifact {
+            artifact: "descriptor",
+            ..
+        })
+    ));
+    assert!(matches!(
+        load_qedmeta(&fixture("qedmeta-bytes-without-width.toml")),
+        Err(ArtifactError::InvalidArtifact {
+            artifact: "qedmeta",
+            ..
+        })
+    ));
+}
