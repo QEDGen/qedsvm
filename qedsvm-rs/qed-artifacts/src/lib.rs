@@ -72,6 +72,11 @@ pub enum ArtifactError {
         path: PathBuf,
         message: String,
     },
+    InvalidArtifact {
+        artifact: &'static str,
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl fmt::Display for ArtifactError {
@@ -96,6 +101,11 @@ impl fmt::Display for ArtifactError {
             Self::InvalidDescriptor { path, message } => {
                 write!(f, "--descriptor {}: {}", path.display(), message)
             }
+            Self::InvalidArtifact {
+                artifact,
+                path,
+                message,
+            } => write!(f, "--{} {}: {}", artifact, path.display(), message),
         }
     }
 }
@@ -106,7 +116,9 @@ impl std::error::Error for ArtifactError {
             Self::Read { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
             Self::Toml { source, .. } => Some(source),
-            Self::UnsupportedSchema { .. } | Self::InvalidDescriptor { .. } => None,
+            Self::UnsupportedSchema { .. }
+            | Self::InvalidDescriptor { .. }
+            | Self::InvalidArtifact { .. } => None,
         }
     }
 }
@@ -202,6 +214,17 @@ pub fn load_qedmeta(path: &Path) -> Result<QedMeta, ArtifactError> {
             max: QEDMETA_SCHEMA_MAX,
         });
     }
+    for layout in &meta.account_layouts {
+        for field in &layout.fields {
+            validate_field_kind(
+                "qedmeta",
+                path,
+                &field.name,
+                &field.kind,
+                field.width_bytes,
+            )?;
+        }
+    }
     Ok(meta)
 }
 
@@ -286,6 +309,15 @@ pub fn load_descriptor(path: &Path) -> Result<RefinementDescriptor, ArtifactErro
             found: descriptor.schema_version,
             max: DESCRIPTOR_SCHEMA_MAX,
         });
+    }
+    for field in &descriptor.layout {
+        validate_field_kind(
+            "descriptor",
+            path,
+            &field.name,
+            &field.kind,
+            field.width_bytes,
+        )?;
     }
     if let Some(layout) = descriptor.explicit_layout() {
         if !layout
@@ -373,6 +405,32 @@ fn read(path: &Path) -> Result<String, ArtifactError> {
     std::fs::read_to_string(path).map_err(|source| ArtifactError::Read {
         path: path.to_owned(),
         source,
+    })
+}
+
+/// The only field kinds the artifact formats define. Anything else used to
+/// fall through to a zero width `Bytes` in `field_kind`, so a typo in a
+/// descriptor or sidecar silently shrank the layout instead of failing
+/// closed like a future schema version does.
+fn validate_field_kind(
+    artifact: &'static str,
+    path: &Path,
+    name: &str,
+    kind: &str,
+    width_bytes: Option<usize>,
+) -> Result<(), ArtifactError> {
+    let message = match kind {
+        "pubkey" | "u64" | "byte" => return Ok(()),
+        "bytes" if width_bytes.is_some() => return Ok(()),
+        "bytes" => format!("field {name:?} has kind \"bytes\" without width_bytes"),
+        _ => format!(
+            "field {name:?} has unknown kind {kind:?} (expected \"pubkey\", \"u64\", \"byte\", or \"bytes\")"
+        ),
+    };
+    Err(ArtifactError::InvalidArtifact {
+        artifact,
+        path: path.to_owned(),
+        message,
     })
 }
 
