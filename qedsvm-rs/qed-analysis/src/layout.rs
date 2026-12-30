@@ -47,33 +47,41 @@ fn codama_type_size(
     match ty.get("kind")?.as_str()? {
         "publicKeyTypeNode" => Some(32),
         "numberTypeNode" => codama_number_size(ty.get("format")?.as_str()?),
-        // Solana COption: a fixed prefix (u32 here) + the item bytes.
+        // Solana COption: a fixed prefix (u32 here) + the item bytes. The
+        // 4-byte default applies only when no prefix is declared; a declared
+        // prefix that does not size must fail closed, not silently become 4.
         "optionTypeNode" => {
-            let prefix = ty
-                .get("prefix")
-                .and_then(|p| codama_type_size(p, defined))
-                .unwrap_or(4);
-            Some(prefix + codama_type_size(ty.get("item")?, defined)?)
+            let prefix = match ty.get("prefix") {
+                Some(p) => codama_type_size(p, defined)?,
+                None => 4,
+            };
+            prefix.checked_add(codama_type_size(ty.get("item")?, defined)?)
         }
-        "booleanTypeNode" => ty
-            .get("size")
-            .and_then(|s| codama_type_size(s, defined))
-            .or(Some(1)),
-        "enumTypeNode" => ty
-            .get("size")
-            .and_then(|s| codama_type_size(s, defined))
-            .or(Some(1)),
+        // Likewise the 1-byte default is only for an absent size node.
+        "booleanTypeNode" | "enumTypeNode" => match ty.get("size") {
+            Some(s) => codama_type_size(s, defined),
+            None => Some(1),
+        },
         "arrayTypeNode" => {
             let item = codama_type_size(ty.get("item")?, defined)?;
             // `fixedCountNode { value: N }` — older Codama uses `count` key.
+            // Any other count kind (remainder/prefixed) is variable-size.
             let count = ty.get("count")?;
-            let n = count
-                .get("value")
-                .or_else(|| count.get("count"))?
-                .as_u64()? as usize;
-            Some(item * n)
+            if let Some(kind) = count.get("kind").and_then(|k| k.as_str()) {
+                if kind != "fixedCountNode" {
+                    return None;
+                }
+            }
+            let n = usize::try_from(
+                count
+                    .get("value")
+                    .or_else(|| count.get("count"))?
+                    .as_u64()?,
+            )
+            .ok()?;
+            item.checked_mul(n)
         }
-        "fixedSizeTypeNode" => ty.get("size")?.as_u64().map(|n| n as usize),
+        "fixedSizeTypeNode" => usize::try_from(ty.get("size")?.as_u64()?).ok(),
         "definedTypeLinkNode" => {
             let name = ty.get("name")?.as_str()?;
             codama_type_size(defined.get(name)?.get("type")?, defined)
@@ -146,11 +154,13 @@ pub fn parse_account_layout(
         let kind = codama_field_kind(ty, &defined)
             .ok_or_else(|| format!("codama: field {:?}: unclassifiable", fname))?;
         fields.push(AccountField {
-            name: fname,
+            name: fname.clone(),
             offset,
             kind,
         });
-        offset += size;
+        offset = offset
+            .checked_add(size)
+            .ok_or_else(|| format!("codama: field {:?}: layout size overflow", fname))?;
     }
     Ok(AccountLayout {
         name: name.to_string(),
@@ -192,6 +202,48 @@ mod tests {
             (by("state").offset, by("state").kind.clone()),
             (108, FieldKind::Byte)
         );
+    }
+
+    #[test]
+    fn malformed_type_nodes_fail_closed_instead_of_defaulting_a_size() {
+        use serde_json::json;
+        let layout = |ty: serde_json::Value| {
+            parse_account_layout(
+                &json!({"accounts":[{"name":"acct","data":{"fields":[
+                    {"name":"field","type":ty},
+                    {"name":"tail","type":{"kind":"numberTypeNode","format":"u8"}}
+                ]}}]}),
+                "acct",
+            )
+        };
+        // A present-but-unparseable option prefix / bool / enum size must not
+        // silently become the 4-byte / 1-byte default: every following field
+        // offset would be computed from a size the IDL never declared.
+        for ty in [
+            json!({"kind":"optionTypeNode","prefix":{"kind":"stringTypeNode"},
+                   "item":{"kind":"numberTypeNode","format":"u64"}}),
+            json!({"kind":"booleanTypeNode",
+                   "size":{"kind":"numberTypeNode","format":"f64"}}),
+            json!({"kind":"enumTypeNode",
+                   "size":{"kind":"numberTypeNode","format":"f64"}}),
+            // A remainder-count array is variable-size, not a fixed 3 bytes.
+            json!({"kind":"arrayTypeNode",
+                   "count":{"kind":"remainderCountNode","value":3},
+                   "item":{"kind":"numberTypeNode","format":"u8"}}),
+            // 8 * 2^61 overflows usize; must error, not panic or wrap to 0.
+            json!({"kind":"arrayTypeNode",
+                   "count":{"kind":"fixedCountNode","value":2305843009213693952u64},
+                   "item":{"kind":"numberTypeNode","format":"u64"}}),
+        ] {
+            assert!(layout(ty.clone()).is_err(), "must reject {ty}");
+        }
+        // A well-formed fixed array still sizes normally.
+        let ok = layout(json!({"kind":"arrayTypeNode",
+            "count":{"kind":"fixedCountNode","value":3},
+            "item":{"kind":"numberTypeNode","format":"u16"}}))
+        .expect("fixed array layout");
+        assert_eq!(ok.size, 7);
+        assert_eq!(ok.fields[1].offset, 6);
     }
 
     #[test]
